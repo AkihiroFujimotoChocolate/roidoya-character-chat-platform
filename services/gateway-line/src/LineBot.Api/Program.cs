@@ -12,6 +12,7 @@ var version = builder.Configuration["ContractVersion"] ?? "0.1";
 if (version is not ("0.1" or "0.2"))
     throw new InvalidOperationException($"Unsupported ContractVersion '{version}'.");
 
+// The in-memory queue will be removed when RabbitMQ and Azure Service Bus are introduced.
 builder.Services.AddSingleton<ILineWebhookEventQueue, LocalLineWebhookEventQueue>();
 builder.Services.AddSingleton<IIdempotencyService, IdempotencyService>();
 builder.Services.AddScoped<ILineEventFilter, LineEventFilter>();
