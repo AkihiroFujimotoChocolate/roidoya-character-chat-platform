@@ -23,6 +23,10 @@ public sealed class ConversationHistoryTests(ITestOutputHelper output)
         var scope = ConversationScopeInput.From(caseId);
         await using var host = new CoreTestHost(output, caseId,
             $"{condition} Query the requested conversation and its messages; SDK fixture has {count} messages. HTTP 200, sequences [{expectedSequences}].");
+        string preparedId = $"{caseId}:{target}";
+        output.WriteLine($"Expected scope={scope.RouteKey}; prepared current references={(target == "A" ? $"{caseId}:A then " : "")}{caseId}:B; conversation={ConversationDocument(preparedId, scope, count)}; target={preparedId}; limit={limit}");
+        foreach (int i in Enumerable.Range(1, count))
+            output.WriteLine($"Prepared SDK message={MessageDocument(preparedId, scope, MessageFor(caseId, scope, i), i, "ba614450-6fad-4ef8-9253-b966508faa7d")}");
         string id = await GetHistoryTargetAsync(host, scope, caseId, target);
         var targetDocuments = new HistoryTarget(id, scope, count, caseId);
         var messages = Enumerable.Range(1, count)
@@ -67,12 +71,21 @@ public sealed class ConversationHistoryTests(ITestOutputHelper output)
         var scope = ConversationScopeInput.From(caseId);
         await using var host = new CoreTestHost(output, caseId,
             $"{condition} SDK matches one update, accepts two messages at n+1 and n+2, commits with failure={failCommit} for n={string.Join(",", initialSequences)}.");
+        string InteractionId(int n) => n == 20 ? "05b77865-37eb-4a11-a355-e3096ca263f1"
+                : failCommit ? "aaa22fdd-75f2-44ff-bb6f-98006ce349a4" : "9491f878-b5c5-4b16-9a6b-6c5901bbd1b5";
+        output.WriteLine($"Expected scope={scope.RouteKey}; prepared current references={caseId}:A then {caseId}:B");
+        foreach (int n in initialSequences)
+        {
+            string turn = $"{caseId}-{n}";
+            string expectedHttp = failCommit ? "non-200 or injected failure" : $"200 interaction_id={InteractionId(n)}";
+            output.WriteLine($"Prepared SDK conversation={ConversationDocument($"{caseId}:A", scope, n)}; expected update={n + 2}; expected HTTP={expectedHttp}");
+            output.WriteLine($"Expected inserts: {MessageFor(turn, scope, 1)} at {n+1}, {MessageFor(turn, scope, 2)} at {n+2}, interaction_id={InteractionId(n)}");
+        }
         string id = await GetHistoryTargetAsync(host, scope, caseId, "A");
         foreach (int n in initialSequences)
         {
             string sample = $"{caseId}-{n}";
-            string interactionId = n == 20 ? "05b77865-37eb-4a11-a355-e3096ca263f1"
-                : failCommit ? "aaa22fdd-75f2-44ff-bb6f-98006ce349a4" : "9491f878-b5c5-4b16-9a6b-6c5901bbd1b5";
+            string interactionId = InteractionId(n);
             var input = MessageFor(sample, scope, 1);
             var answer = MessageFor(sample, scope, 2);
             var targetDocuments = new HistoryTarget(id, scope, n, caseId);
@@ -156,33 +169,28 @@ public sealed class ConversationHistoryTests(ITestOutputHelper output)
 
     private static IReadOnlyList<BsonDocument> PreparedMessageResult(MongoCall call, BsonDocument[] messages)
     {
-        // These fixtures cover unspecified order, sequence in either direction, and grouping by speaker.
-        // An unordered cursor deliberately differs from both of the sorted cursors.
-        int[][] orders = [[3, 1, 4, 2], [1, 2, 3, 4], [4, 3, 2, 1], [2, 4, 1, 3], [1, 3, 2, 4]];
-        var candidates = orders.Select(order => order.Where(i => i <= messages.Length)
-            .Select(i => messages[i - 1]).ToArray());
-        var rows = candidates.FirstOrDefault(batch => IsInRequestedOrder(batch, call.Sort))
-            ?? throw new NotSupportedException($"No prepared result for sort {call.Sort}");
+        int[] fixtureOrder = [3, 1, 4, 2];
+        var rows = fixtureOrder.Where(i => i <= messages.Length).Select(i => messages[i - 1]).ToArray();
+        IOrderedEnumerable<BsonDocument>? sorted = null;
+        if (call.Sort is not null)
+        {
+            foreach (var key in call.Sort)
+            {
+                BsonValue Value(BsonDocument row) => MongoDocumentFilter.Field(row, key.Name) ?? BsonNull.Value;
+                sorted = (sorted, key.Value.ToInt32()) switch
+                {
+                    (null, 1) => rows.OrderBy(Value),
+                    (null, -1) => rows.OrderByDescending(Value),
+                    (_, 1) => sorted!.ThenBy(Value),
+                    (_, -1) => sorted!.ThenByDescending(Value),
+                    _ => throw new NotSupportedException($"Unexpected sort direction: {key}")
+                };
+            }
+        }
+        if (sorted is not null) rows = sorted.ToArray();
         int maximum = call.Limit.GetValueOrDefault();
         return rows.Where(d => MongoDocumentFilter.Matches(call.Filter!, d)).Skip(call.Skip ?? 0)
             .Take(maximum == 0 ? rows.Length : Math.Abs(maximum)).ToArray();
-    }
-
-    private static bool IsInRequestedOrder(BsonDocument[] rows, BsonDocument? sort)
-    {
-        if (sort is null) return true;
-        for (int i = 1; i < rows.Length; i++)
-        {
-            foreach (var key in sort)
-            {
-                var previous = MongoDocumentFilter.Field(rows[i - 1], key.Name) ?? BsonNull.Value;
-                var current = MongoDocumentFilter.Field(rows[i], key.Name) ?? BsonNull.Value;
-                int order = previous.CompareTo(current) * Math.Sign(key.Value.ToInt32());
-                if (order > 0) return false;
-                if (order < 0) break;
-            }
-        }
-        return true;
     }
 
     private static void AssertHttpMessage(JsonElement actual, Message expected)
@@ -215,6 +223,23 @@ public sealed class ConversationHistoryTests(ITestOutputHelper output)
         var update = Assert.Single(writes, c => c.Kind is "Update" or "Replace");
         Assert.True(target.SelectsConversation(update.Filter), $"Unexpected update target: {update.Filter}");
         Assert.Equal(n + 2, UpdatedLastSequence(update, n));
+        if (update.Kind == "Replace")
+            Assert.Equal(target.Id, Assert.Single(update.Documents)["conversation"]["id"].AsString);
+        else
+        {
+            foreach (var operation in update.Update!)
+            foreach (var change in operation.Value.AsBsonDocument)
+            {
+                static bool AffectsId(string path) => path is "conversation" or "conversation.id"
+                    || path.StartsWith("conversation.id.", StringComparison.Ordinal);
+                if (operation.Name == "$rename")
+                    Assert.False(AffectsId(change.Value.AsString));
+                if (!AffectsId(change.Name) || operation.Name == "$setOnInsert") continue;
+                Assert.Equal("$set", operation.Name);
+                var id = change.Name == "conversation" ? change.Value["id"] : change.Value;
+                Assert.Equal(target.Id, id.AsString);
+            }
+        }
 
         var documents = writes.Where(c => c.Kind == "Insert").SelectMany(c => c.Documents).ToArray();
         Assert.Equal(2, documents.Length);

@@ -133,6 +133,12 @@ public sealed class CurrentConversationTests(ITestOutputHelper output)
         foreach (var other in scope.OneFieldChanged())
             Assert.False(MongoDocumentFilter.Matches(filter, other.Route(priorId)), $"Filter {filter} includes a different route: {other.RouteKey}.");
 
+        var message = scope.Route(priorId);
+        message["_id"] = "message:previous";
+        message["type"] = "message";
+        message["message"] = new BsonDocument("id", "previous");
+        Assert.False(MongoDocumentFilter.Matches(filter, message), $"Filter {filter} includes a previous message.");
+
         var conversation = scope.Route(priorId);
         conversation["_id"] = "conversation:" + priorId;
         conversation["type"] = "conversation";

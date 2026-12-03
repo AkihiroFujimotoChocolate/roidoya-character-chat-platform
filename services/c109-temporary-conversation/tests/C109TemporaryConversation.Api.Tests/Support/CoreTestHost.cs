@@ -28,7 +28,7 @@ internal sealed class CoreTestHost : IAsyncDisposable
     private const string RequestHeader = "X-C109-Test-Request";
     private readonly ITestApplication factory;
     private readonly ITestOutputHelper output;
-    private HttpClient? client;
+    private Task<HttpClient>? startup;
     private int requestNumber;
     private ResponseObservation? currentRequest;
 
@@ -52,7 +52,10 @@ internal sealed class CoreTestHost : IAsyncDisposable
 
     internal async Task<ObservedReply> PostAsync(string operation, object request, SdkGate? gate = null)
     {
-        client ??= factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+        startup ??= Task.Run(() => factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false }));
+        HttpClient client;
+        try { client = await startup.WaitAsync(Limit); }
+        catch (TimeoutException) { output.WriteLine("Timed out while starting the test host."); throw; }
         var path = "/core/v0.2/" + operation;
         var bytes = JsonSerializer.SerializeToUtf8Bytes(request);
         var observation = new ResponseObservation((++requestNumber).ToString(System.Globalization.CultureInfo.InvariantCulture), gate);
@@ -96,7 +99,15 @@ internal sealed class CoreTestHost : IAsyncDisposable
             {
                 waitingFor = "HTTP response body";
                 int status = (int)response.StatusCode;
-                var body = await response.Content.ReadAsByteArrayAsync(cancel.Token).WaitAsync(Limit);
+                output.WriteLine($"HTTP status={status}");
+                byte[] body;
+                try { body = await response.Content.ReadAsByteArrayAsync(cancel.Token).WaitAsync(Limit); }
+                catch (Exception ex) when (status != 200 && gate?.ResultTask.IsFaulted == true && CausedBy(ex, gate.Failure))
+                {
+                    Assert.Equal<int?>(status, observation.StatusAtStart);
+                    output.WriteLine($"HTTP body ended with the injected commit failure: {ex}");
+                    return new(status, default, ex);
+                }
                 output.WriteLine($"HTTP {status}; body={Encoding.UTF8.GetString(body)}");
                 Assert.Equal<int?>(status, observation.StatusAtStart);
                 if (status == 200 && gate is not null)
@@ -126,7 +137,7 @@ internal sealed class CoreTestHost : IAsyncDisposable
             currentRequest = null;
             foreach (var call in Probe.Calls.Skip(callStart))
                 output.WriteLine($"SDK {call.Kind} db={call.Database} collection={call.Collection} transaction={call.Transaction} " +
-                    $"filter={call.Filter} sort={call.Sort} limit={call.Limit} update={call.Update} upsert={call.Upsert} " +
+                    $"filter={call.Filter} sort={call.Sort} limit={call.Limit} skip={call.Skip} projection={call.Projection} update={call.Update} upsert={call.Upsert} " +
                     $"documents=[{string.Join(", ", call.Documents)}]");
             foreach (var result in Probe.Diagnostics.Skip(resultStart)) output.WriteLine(result);
             output.WriteLine($"#{observation.Id} OnStarting HTTP={observation.StatusAtStart}; SDK task at OnStarting={observation.StateAtStart}; final={gate?.ResultTask.Status}");
@@ -143,8 +154,15 @@ internal sealed class CoreTestHost : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        client?.Dispose();
-        try { await factory.DisposeAsync().AsTask().WaitAsync(Limit); }
+        async Task StopAsync()
+        {
+            try
+            {
+                if (startup is not null) (await startup).Dispose();
+            }
+            finally { await factory.DisposeAsync(); }
+        }
+        try { await Task.Run(StopAsync).WaitAsync(Limit); }
         catch (TimeoutException) { output.WriteLine("Timed out while stopping the test host."); throw; }
     }
 
