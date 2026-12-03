@@ -55,7 +55,8 @@ internal static class MongoConversationDocuments
         ConversationMessage message,
         long sequence)
     {
-        var document = Base("message:" + Guid.NewGuid().ToString("D"), "message", scope);
+        var documentId = Guid.NewGuid().ToString("D");
+        var document = Base("message:" + documentId, "message", scope, documentId);
         document.Add("conversation", new BsonDocument("id", conversationId.Value));
         document.Add("interaction_id", interactionId.Value);
         document.Add("message", new BsonDocument("id", message.Id.Value));
@@ -72,12 +73,13 @@ internal static class MongoConversationDocuments
         return document;
     }
 
-    private static BsonDocument Base(string mongoId, string type, ConversationScope scope)
+    private static BsonDocument Base(
+        string mongoId, string type, ConversationScope scope, string? documentId = null)
     {
         var document = new BsonDocument
         {
             { "_id", mongoId },
-            { "id", Guid.NewGuid().ToString("D") },
+            { "id", documentId ?? Guid.NewGuid().ToString("D") },
             { "type", type }
         };
         foreach (var field in ScopeFields(scope))
