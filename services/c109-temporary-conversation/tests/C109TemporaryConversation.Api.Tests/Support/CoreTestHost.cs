@@ -28,6 +28,7 @@ internal sealed class CoreTestHost : IAsyncDisposable
     private const string RequestHeader = "X-C109-Test-Request";
     private readonly ITestApplication factory;
     private readonly ITestOutputHelper output;
+    private readonly CancellationTokenSource stopStartup = new();
     private Task<HttpClient>? startup;
     private int requestNumber;
     private ResponseObservation? currentRequest;
@@ -38,6 +39,7 @@ internal sealed class CoreTestHost : IAsyncDisposable
         var caseHash = SHA256.HashData(Encoding.UTF8.GetBytes(caseId));
         DatabaseName = "c109_test_" + Convert.ToHexString(caseHash[..8]);
         output.WriteLine($"{caseId}; MongoDB:DatabaseName={DatabaseName}; MongoDB:ConnectionString={Connection}");
+        output.WriteLine($"Expected SDK collection={DatabaseName}.conversations");
         output.WriteLine(expectations);
 
         // The service's entry point can be internal or public. Select its assembly
@@ -55,7 +57,11 @@ internal sealed class CoreTestHost : IAsyncDisposable
         startup ??= Task.Run(() => factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false }));
         HttpClient client;
         try { client = await startup.WaitAsync(Limit); }
-        catch (TimeoutException) { output.WriteLine("Timed out while starting the test host."); throw; }
+        catch (TimeoutException)
+        {
+            output.WriteLine("Timed out while starting the test host.");
+            throw;
+        }
         var path = "/core/v0.2/" + operation;
         var bytes = JsonSerializer.SerializeToUtf8Bytes(request);
         var observation = new ResponseObservation((++requestNumber).ToString(System.Globalization.CultureInfo.InvariantCulture), gate);
@@ -78,6 +84,10 @@ internal sealed class CoreTestHost : IAsyncDisposable
                 {
                     // Preserve the application error when the request failed before calling the SDK.
                     using var early = await send;
+                    waitingFor = "HTTP response body before SDK arrival";
+                    output.WriteLine($"HTTP status={(int)early.StatusCode}");
+                    var earlyBody = await early.Content.ReadAsByteArrayAsync(cancel.Token).WaitAsync(Limit);
+                    output.WriteLine($"HTTP {(int)early.StatusCode}; body={Encoding.UTF8.GetString(earlyBody)}");
                     throw new InvalidOperationException($"HTTP {(int)early.StatusCode} arrived before the expected SDK call.");
                 }
                 gate.Release();
@@ -158,9 +168,20 @@ internal sealed class CoreTestHost : IAsyncDisposable
         {
             try
             {
-                if (startup is not null) (await startup).Dispose();
+                await stopStartup.CancelAsync();
+                // CreateHost releases its caller on cancellation. Let CreateClient finish
+                // touching the factory's client list before disposing those clients.
+                if (startup is not null) await startup;
             }
-            finally { await factory.DisposeAsync(); }
+            catch (Exception) when (startup?.IsFaulted == true || startup?.IsCanceled == true)
+            {
+                // PostAsync has already reported the startup failure.
+            }
+            finally
+            {
+                try { await factory.DisposeAsync(); }
+                finally { stopStartup.Dispose(); }
+            }
         }
         try { await Task.Run(StopAsync).WaitAsync(Limit); }
         catch (TimeoutException) { output.WriteLine("Timed out while stopping the test host."); throw; }
@@ -210,11 +231,45 @@ internal sealed class CoreTestHost : IAsyncDisposable
             ["MongoDB:DatabaseName"] = test.DatabaseName
         };
 
+        private Task hostCreation = Task.CompletedTask;
+
+        public override async ValueTask DisposeAsync()
+        {
+            try { await base.DisposeAsync(); }
+            finally { await hostCreation; }
+        }
+
         protected override IHost CreateHost(IHostBuilder builder)
         {
             builder.UseEnvironment("Testing");
             builder.ConfigureHostConfiguration(config => config.AddInMemoryCollection(settings));
-            return base.CreateHost(builder);
+            // Build has no cancellation parameter. Transfer ownership only if this
+            // factory is still starting; a host built after timeout is disposed here.
+            var token = test.stopStartup.Token;
+            var ready = new TaskCompletionSource<IHost>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var registration = token.Register(() => ready.TrySetCanceled(token));
+            hostCreation = Task.Run(async () =>
+            {
+                IHost? host = null;
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    host = builder.Build();
+                    token.ThrowIfCancellationRequested();
+                    await host.StartAsync(token);
+                    if (ready.TrySetResult(host)) host = null;
+                }
+                catch (Exception error) { ready.TrySetException(error); }
+                finally
+                {
+                    if (host is not null)
+                    {
+                        try { host.Services.GetService<IHostApplicationLifetime>()?.StopApplication(); }
+                        finally { host.Dispose(); }
+                    }
+                }
+            });
+            return ready.Task.GetAwaiter().GetResult();
         }
 
         protected override void ConfigureWebHost(IWebHostBuilder builder)

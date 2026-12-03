@@ -32,9 +32,11 @@ internal sealed class RecordingCollection<T>(MongoProbe probe, IMongoDatabase da
                     Call("Find") with { Filter = Filter() }, args[first + 1]);
             case "InsertOneAsync":
                 probe.Record(Call("Insert") with { Written = [Document((T)args[first]!)] });
+                probe.RecordResult($"{method.Name} completed successfully.");
                 return Task.CompletedTask;
             case "InsertManyAsync":
                 probe.Record(Call("Insert") with { Written = ((IEnumerable<T>)args[first]!).Select(Document).ToArray() });
+                probe.RecordResult($"{method.Name} completed successfully.");
                 return Task.CompletedTask;
             case "UpdateOneAsync":
                 var options = args[first + 2] as UpdateOptions;
@@ -53,7 +55,9 @@ internal sealed class RecordingCollection<T>(MongoProbe probe, IMongoDatabase da
             case "DeleteOneAsync":
             case "DeleteManyAsync":
                 probe.Record(Call("Delete") with { Filter = Filter() });
-                return Task.FromResult<DeleteResult>(new DeleteResult.Acknowledged(1));
+                var deletion = new DeleteResult.Acknowledged(1);
+                probe.RecordResult($"{method.Name} acknowledged; deleted={deletion.DeletedCount}.");
+                return Task.FromResult<DeleteResult>(deletion);
             default: throw MongoSdkProxy.Unsupported(method);
         }
     }

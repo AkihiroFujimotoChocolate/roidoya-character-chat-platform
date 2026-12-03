@@ -37,15 +37,18 @@ public sealed class CurrentConversationTests(ITestOutputHelper output)
             $"{condition}; insert a new conversation and upsert route {scope.RouteKey} with the same ID in one transaction; " +
             $"writes succeed; commit {(failCommit ? "fails; non-200 or the injected failure" : "succeeds; HTTP 200 with the stored ID")}.");
 
-        var issuedIds = new HashSet<string>(StringComparer.Ordinal);
+        BsonDocument? previousConversation = null;
         for (var attempt = 0; attempt < starts; attempt++)
         {
             var offset = host.Probe.Calls.Count;
             var gate = host.Probe.ArmCommit(failCommit);
             var reply = await host.PostAsync("start-new-conversation", scope.Request, gate);
             var calls = host.Probe.Calls.Skip(offset).ToArray();
-            var newId = AssertNewConversationWrites(host.DatabaseName, scope, calls);
-            Assert.True(issuedIds.Add(newId), $"Repeated conversation ID: {newId}");
+            var created = AssertNewConversationWrites(host.DatabaseName, scope, calls, previousConversation);
+            string newId = created["conversation"]["id"].AsString;
+            if (previousConversation is not null)
+                Assert.NotEqual(previousConversation["conversation"]["id"].AsString, newId);
+            previousConversation = created;
 
             if (failCommit)
             {
@@ -96,7 +99,8 @@ public sealed class CurrentConversationTests(ITestOutputHelper output)
         return observed.GetString();
     }
 
-    private static string AssertNewConversationWrites(string database, ConversationScopeInput scope, MongoCall[] calls)
+    private static BsonDocument AssertNewConversationWrites(string database, ConversationScopeInput scope, MongoCall[] calls,
+        BsonDocument? previousConversation)
     {
         var commit = Assert.Single(calls, c => c.Kind == "Commit");
         Assert.NotNull(commit.Transaction);
@@ -115,28 +119,111 @@ public sealed class CurrentConversationTests(ITestOutputHelper output)
         Assert.Equal("conversation", conversation["type"].AsString);
         var id = conversation["conversation"].AsBsonDocument["id"].AsString;
         var route = Assert.Single(writes, c => c.Kind is "Update" or "Replace");
-        AssertRouteFilter(route.Filter!, scope);
+        string priorId = previousConversation is null ? "conversation:previous" : previousConversation["conversation"]["id"].AsString;
+        AssertRouteFilter(route.Filter!, scope, priorId);
+        if (previousConversation is not null)
+            Assert.False(MongoDocumentFilter.Matches(route.Filter!, previousConversation),
+                $"Route update also selects the previously created conversation: {previousConversation}");
         Assert.True(route.Upsert, "The request must also create the current route when it is absent.");
 
-        // The ID must change even when the target route already exists.
-        var changedFields = route.Kind == "Replace"
-            ? Assert.Single(route.Documents)
-            : route.Update!["$set"].AsBsonDocument;
-        Assert.Equal(id, MongoDocumentFilter.Field(changedFields, "conversation.id")?.AsString);
-        return id;
+        // Check the observable route fields both when inserting and when modifying an existing route.
+        foreach (bool inserting in new[] { false, true })
+        {
+            var oldRoute = scope.Route(priorId);
+            BsonValue? Result(string path)
+            {
+                var initial = inserting ? FilterEquality(route.Filter!, path) : MongoDocumentFilter.Field(oldRoute, path);
+                return RouteFieldAfterWrite(route, path, initial, inserting);
+            }
+
+            Assert.Equal(id, Result("conversation.id")?.AsString);
+            Assert.Equal("conversation_route", Result("type")?.AsString);
+            var key = Result("_id");
+            if (!inserting) Assert.NotNull(key);
+            if (key is not null) Assert.Equal(scope.RouteKey, key.AsBsonDocument);
+            // Retain non-scope predicates (including a conditional previous conversation ID) at
+            // their original values while testing whether the scope still identifies the route.
+            var scopeProbe = scope.Route(priorId);
+            if (key is null) scopeProbe.Remove("_id");
+            foreach (var (group, field, expected) in new[]
+            {
+                ("origin", "channel_type", scope.ChannelType), ("origin", "channel_instance_id", scope.ChannelInstanceId),
+                ("actor", "id", scope.ActorId), ("character", "id", scope.CharacterId)
+            })
+            {
+                var value = Result(group + "." + field);
+                if (key is null) Assert.NotNull(value);
+                if (value is null) scopeProbe[group].AsBsonDocument.Remove(field);
+                else Assert.Equal(expected, value.AsString);
+            }
+            Assert.True(MongoDocumentFilter.Matches(route.Filter!, scopeProbe),
+                $"Written route no longer matches the requested scope: {route.Filter}");
+        }
+        return conversation;
     }
 
-    private static void AssertRouteFilter(BsonDocument filter, ConversationScopeInput scope)
+    private static BsonValue? FilterEquality(BsonDocument filter, string path)
     {
-        const string priorId = "conversation:previous";
+        foreach (var term in filter)
+        {
+            if (term.Name == "$and")
+            {
+                foreach (var child in term.Value.AsBsonArray)
+                    if (FilterEquality(child.AsBsonDocument, path) is { } value) return value;
+                continue;
+            }
+            if (term.Name != path && !path.StartsWith(term.Name + ".", StringComparison.Ordinal)) continue;
+            BsonValue equality = term.Value;
+            if (equality is BsonDocument expression && expression.Names.Any(n => n.StartsWith('$')))
+            {
+                if (expression.TryGetValue("$eq", out var eq)) equality = eq;
+                else if (expression.TryGetValue("$in", out var set) && set.AsBsonArray.Count == 1) equality = set.AsBsonArray[0];
+                else continue;
+            }
+            if (term.Name == path) return equality;
+            if (equality is BsonDocument parent)
+                return MongoDocumentFilter.Field(parent, path[(term.Name.Length + 1)..]);
+        }
+        return null;
+    }
+
+    private static BsonValue? RouteFieldAfterWrite(MongoCall route, string path, BsonValue? prior, bool inserting)
+    {
+        if (route.Kind == "Replace")
+            return MongoDocumentFilter.Field(Assert.Single(route.Documents), path) ?? (path == "_id" ? prior : null);
+        foreach (var operation in route.Update!)
+        {
+            if (operation.Name == "$setOnInsert" && !inserting) continue;
+            foreach (var field in operation.Value.AsBsonDocument)
+            {
+                if (field.Name != path && !path.StartsWith(field.Name + ".", StringComparison.Ordinal))
+                {
+                    Assert.False(path == "_id" && field.Name.StartsWith("_id.", StringComparison.Ordinal),
+                        "The route key is immutable.");
+                    if (operation.Name == "$rename")
+                    {
+                        string destination = field.Value.AsString;
+                        Assert.False(path == destination || path.StartsWith(destination + ".", StringComparison.Ordinal),
+                            $"Rename into a route identity field: {destination}");
+                    }
+                    continue;
+                }
+                if (operation.Name is "$unset" or "$rename") return null;
+                Assert.Contains(operation.Name, new[] { "$set", "$setOnInsert" });
+                if (field.Name == path) return field.Value;
+                return field.Value is BsonDocument parent ? MongoDocumentFilter.Field(parent, path[(field.Name.Length + 1)..]) : null;
+            }
+        }
+        return prior;
+    }
+
+    private static void AssertRouteFilter(BsonDocument filter, ConversationScopeInput scope, string priorId = "conversation:previous")
+    {
         Assert.True(MongoDocumentFilter.Matches(filter, scope.Route(priorId)), $"Expected current route excluded by {filter}.");
         foreach (var other in scope.OneFieldChanged())
             Assert.False(MongoDocumentFilter.Matches(filter, other.Route(priorId)), $"Filter {filter} includes a different route: {other.RouteKey}.");
 
-        var message = scope.Route(priorId);
-        message["_id"] = "message:previous";
-        message["type"] = "message";
-        message["message"] = new BsonDocument("id", "previous");
+        var message = ConversationHistoryTests.PreparedMessageDocument(priorId, scope, "previous", 1);
         Assert.False(MongoDocumentFilter.Matches(filter, message), $"Filter {filter} includes a previous message.");
 
         var conversation = scope.Route(priorId);

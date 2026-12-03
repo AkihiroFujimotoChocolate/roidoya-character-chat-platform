@@ -26,11 +26,11 @@ public sealed class ConversationHistoryTests(ITestOutputHelper output)
         string preparedId = $"{caseId}:{target}";
         output.WriteLine($"Expected scope={scope.RouteKey}; prepared current references={(target == "A" ? $"{caseId}:A then " : "")}{caseId}:B; conversation={ConversationDocument(preparedId, scope, count)}; target={preparedId}; limit={limit}");
         foreach (int i in Enumerable.Range(1, count))
-            output.WriteLine($"Prepared SDK message={MessageDocument(preparedId, scope, MessageFor(caseId, scope, i), i, "ba614450-6fad-4ef8-9253-b966508faa7d")}");
+            output.WriteLine($"Prepared SDK message={PreparedMessageDocument(preparedId, scope, caseId, i)}");
         string id = await GetHistoryTargetAsync(host, scope, caseId, target);
         var targetDocuments = new HistoryTarget(id, scope, count, caseId);
         var messages = Enumerable.Range(1, count)
-            .Select(i => MessageDocument(id, scope, MessageFor(caseId, scope, i), i, "ba614450-6fad-4ef8-9253-b966508faa7d"))
+            .Select(i => PreparedMessageDocument(id, scope, caseId, i))
             .ToArray();
 
         int start = host.Probe.Calls.Count;
@@ -152,8 +152,9 @@ public sealed class ConversationHistoryTests(ITestOutputHelper output)
             { "last_sequence", n }, { "started_at", "2026-12-01T00:00:00Z" }
         };
 
-    private static BsonDocument MessageDocument(string id, ConversationScopeInput scope, Message message, int sequence, string interactionId)
+    internal static BsonDocument PreparedMessageDocument(string id, ConversationScopeInput scope, string sample, int sequence)
     {
+        var message = MessageFor(sample, scope, sequence);
         string storageId = $"a473b472-1fbe-4780-9b86-{sequence:D12}";
         return new BsonDocument
         {
@@ -163,7 +164,7 @@ public sealed class ConversationHistoryTests(ITestOutputHelper output)
             { "actor", new BsonDocument("id", scope.ActorId) }, { "character", new BsonDocument("id", scope.CharacterId) },
             { "speaker", new BsonDocument { { "type", message.SpeakerType }, { "id", message.SpeakerId } } },
             { "content", new BsonArray { new BsonDocument { { "type", "text" }, { "text", message.Text } } } },
-            { "interaction_id", interactionId }, { "sequence", sequence }
+            { "interaction_id", "ba614450-6fad-4ef8-9253-b966508faa7d" }, { "sequence", sequence }
         };
     }
 
@@ -224,20 +225,34 @@ public sealed class ConversationHistoryTests(ITestOutputHelper output)
         Assert.True(target.SelectsConversation(update.Filter), $"Unexpected update target: {update.Filter}");
         Assert.Equal(n + 2, UpdatedLastSequence(update, n));
         if (update.Kind == "Replace")
-            Assert.Equal(target.Id, Assert.Single(update.Documents)["conversation"]["id"].AsString);
+        {
+            var replacement = Assert.Single(update.Documents);
+            Assert.Equal(target.Id, replacement["conversation"]["id"].AsString);
+            Assert.Equal("conversation", replacement["type"].AsString);
+            if (replacement.TryGetValue("_id", out var key))
+                Assert.Equal(target.Conversation["_id"], key);
+        }
         else
         {
             foreach (var operation in update.Update!)
             foreach (var change in operation.Value.AsBsonDocument)
             {
-                static bool AffectsId(string path) => path is "conversation" or "conversation.id"
-                    || path.StartsWith("conversation.id.", StringComparison.Ordinal);
+                static bool AffectsIdentity(string path) =>
+                    path is "_id" or "type" or "conversation" or "conversation.id" ||
+                    path.StartsWith("conversation.id.", StringComparison.Ordinal) ||
+                    path.StartsWith("_id.", StringComparison.Ordinal) || path.StartsWith("type.", StringComparison.Ordinal);
                 if (operation.Name == "$rename")
-                    Assert.False(AffectsId(change.Value.AsString));
-                if (!AffectsId(change.Name) || operation.Name == "$setOnInsert") continue;
+                    Assert.False(AffectsIdentity(change.Value.AsString));
+                if (!AffectsIdentity(change.Name) || operation.Name == "$setOnInsert") continue;
                 Assert.Equal("$set", operation.Name);
-                var id = change.Name == "conversation" ? change.Value["id"] : change.Value;
-                Assert.Equal(target.Id, id.AsString);
+                if (change.Name == "conversation")
+                    Assert.Equal(target.Id, change.Value["id"].AsString);
+                else
+                {
+                    var expected = MongoDocumentFilter.Field(target.Conversation, change.Name);
+                    Assert.NotNull(expected);
+                    Assert.Equal(expected, change.Value);
+                }
             }
         }
 
@@ -288,11 +303,21 @@ public sealed class ConversationHistoryTests(ITestOutputHelper output)
     {
         public string Id => id;
         public BsonDocument Conversation { get; } = ConversationDocument(id, scope, n);
-        private readonly BsonDocument route = scope.Route(id);
+        private readonly BsonDocument route = scope.Route($"{caseId}:B");
         private readonly BsonDocument otherConversation = ConversationDocument(
             id.EndsWith(":A", StringComparison.Ordinal) ? $"{caseId}:B" : $"{caseId}:A", scope, n);
         private readonly BsonDocument[] messages = Enumerable.Range(1, 4).Select(i =>
-            MessageDocument(id, scope, MessageFor(caseId, scope, i), i, "ba614450-6fad-4ef8-9253-b966508faa7d")).ToArray();
+            PreparedMessageDocument(id, scope, caseId, i)).ToArray();
+
+        private IEnumerable<BsonDocument> OtherMessages()
+        {
+            foreach (var message in messages)
+            {
+                var other = message.DeepClone().AsBsonDocument;
+                other["conversation"] = otherConversation["conversation"];
+                yield return other;
+            }
+        }
 
         public IReadOnlyList<BsonDocument> ReadConversation(MongoCall call)
         {
@@ -303,22 +328,22 @@ public sealed class ConversationHistoryTests(ITestOutputHelper output)
         public bool SelectsConversation(BsonDocument? filter) =>
             filter is not null && MongoDocumentFilter.Matches(filter, Conversation)
             && !MongoDocumentFilter.Matches(filter, otherConversation) && !MongoDocumentFilter.Matches(filter, route)
-            && !messages.Any(d => MongoDocumentFilter.Matches(filter, d));
+            && !messages.Concat(OtherMessages()).Any(d => MongoDocumentFilter.Matches(filter, d));
 
         public bool SelectsMessages(BsonDocument? filter)
         {
             if (filter is null || MongoDocumentFilter.Matches(filter, Conversation)
                 || MongoDocumentFilter.Matches(filter, route) || MongoDocumentFilter.Matches(filter, otherConversation))
                 return false;
-            // Check the selection independently of the result injected into this request,
-            // including the empty-history condition and messages with the same sequence in a different conversation.
-            if (!messages.Any(d => MongoDocumentFilter.Matches(filter, d))) return false;
-            return messages.All(d =>
-            {
-                var other = d.DeepClone().AsBsonDocument;
-                other["conversation"] = otherConversation["conversation"];
-                return !MongoDocumentFilter.Matches(filter, other);
-            });
+            if (messages.Any(d => MongoDocumentFilter.Matches(filter, d)))
+                return !OtherMessages().Any(d => MongoDocumentFilter.Matches(filter, d));
+            if (n != 0) return false;
+
+            // No message is available to witness an empty range. Check the named scope
+            // even when a sequence bound or an empty list of message IDs excludes all rows.
+            bool InScope(BsonDocument document) => MongoDocumentFilter.InEmptyQueryScope(filter, document);
+            return messages.Any(InScope) && !OtherMessages().Any(InScope)
+                && !InScope(Conversation) && !InScope(route) && !InScope(otherConversation);
         }
     }
 }
