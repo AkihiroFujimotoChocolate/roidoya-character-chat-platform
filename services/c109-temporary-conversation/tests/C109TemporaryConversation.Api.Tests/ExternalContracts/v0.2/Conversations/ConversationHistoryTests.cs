@@ -222,7 +222,8 @@ public sealed class ConversationHistoryTests(ITestOutputHelper output)
         });
 
         var update = Assert.Single(writes, c => c.Kind is "Update" or "Replace");
-        Assert.True(target.SelectsConversation(update.Filter), $"Unexpected update target: {update.Filter}");
+        if (!target.SelectsConversation(update.Filter))
+            Assert.Fail(target.DescribeUpdateFilter(update.Filter));
         Assert.Equal(n + 2, UpdatedLastSequence(update, n));
         if (update.Kind == "Replace")
         {
@@ -329,6 +330,26 @@ public sealed class ConversationHistoryTests(ITestOutputHelper output)
             filter is not null && MongoDocumentFilter.Matches(filter, Conversation)
             && !MongoDocumentFilter.Matches(filter, otherConversation) && !MongoDocumentFilter.Matches(filter, route)
             && !messages.Concat(OtherMessages()).Any(d => MongoDocumentFilter.Matches(filter, d));
+
+        public string DescribeUpdateFilter(BsonDocument? filter)
+        {
+            if (filter is null) return "Unexpected update target: filter is missing.";
+            var settings = new MongoDB.Bson.IO.JsonWriterSettings
+            {
+                OutputMode = MongoDB.Bson.IO.JsonOutputMode.CanonicalExtendedJson
+            };
+            var lines = new List<string>
+            {
+                $"Unexpected update target: {filter.ToJson(settings)}",
+                $"Target conversation: {Conversation.ToJson(settings)}"
+            };
+            lines.Add($"Target conversation match: {MongoDocumentFilter.Matches(filter, Conversation)} (expected true)");
+            lines.Add($"Other conversation match: {MongoDocumentFilter.Matches(filter, otherConversation)} (expected false)");
+            lines.Add($"Current route match: {MongoDocumentFilter.Matches(filter, route)} (expected false)");
+            lines.Add($"Target messages match: {messages.Any(d => MongoDocumentFilter.Matches(filter, d))} (expected false)");
+            lines.Add($"Other messages match: {OtherMessages().Any(d => MongoDocumentFilter.Matches(filter, d))} (expected false)");
+            return string.Join(Environment.NewLine, lines);
+        }
 
         public bool SelectsMessages(BsonDocument? filter)
         {
