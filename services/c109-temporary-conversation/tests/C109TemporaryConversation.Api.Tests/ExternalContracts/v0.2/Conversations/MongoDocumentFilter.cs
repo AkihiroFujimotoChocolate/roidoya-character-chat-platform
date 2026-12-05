@@ -79,15 +79,23 @@ internal static class MongoDocumentFilter
             operators.GetElement(0).Name.StartsWith('$'))
             return operators.Elements.All(op => op.Name switch
             {
-                "$eq" => op.Value.Equals(value),
-                "$in" => op.Value.AsBsonArray.Any(v => v.Equals(value)),
+                "$eq" => EqualValues(op.Value, value),
+                "$in" => op.Value.AsBsonArray.Any(v => EqualValues(v, value)),
                 "$gt" => value is not null && value.CompareTo(op.Value) > 0,
                 "$gte" => value is not null && value.CompareTo(op.Value) >= 0,
                 "$lt" => value is not null && value.CompareTo(op.Value) < 0,
                 "$lte" => value is not null && value.CompareTo(op.Value) <= 0,
                 _ => throw new NotSupportedException($"Unsupported SDK selector: {op.Name}")
             });
-        return expression.Equals(value);
+        return EqualValues(expression, value);
+    }
+
+    private static bool EqualValues(BsonValue expected, BsonValue? actual)
+    {
+        if (actual is { IsNumeric: true } && expected.IsNumeric)
+            return actual.CompareTo(expected) == 0;
+
+        return expected.Equals(actual);
     }
 
     internal static BsonValue? Field(BsonDocument document, string path)
