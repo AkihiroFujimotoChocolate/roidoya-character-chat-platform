@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - feat/c109-temporary-conversation
   pull_request:
 
 permissions:
@@ -35,3 +36,26 @@ jobs:
 
       - name: Test (Release)
         run: dotnet test ./roidoya-character-platform.sln --configuration Release --no-build -p:EnablePhase2GatewayTests=true --logger "console;verbosity=normal"
+
+  build-and-test-core:
+    runs-on: ubuntu-latest
+    env:
+      CORE_TEST_PROJECT: services/c109-temporary-conversation/tests/C109TemporaryConversation.Api.Tests/C109TemporaryConversation.Api.Tests.csproj
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Restore
+        run: dotnet restore "$CORE_TEST_PROJECT"
+
+      - name: Build (Release)
+        run: dotnet build "$CORE_TEST_PROJECT" --configuration Release --no-restore
+
+      - name: Test (Release)
+        run: dotnet test "$CORE_TEST_PROJECT" --configuration Release --no-build --no-restore --logger "console;verbosity=normal"
