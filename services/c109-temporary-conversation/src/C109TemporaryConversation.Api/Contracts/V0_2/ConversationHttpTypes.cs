@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
 namespace C109TemporaryConversation.Api.Contracts.V0_2;
@@ -55,6 +57,9 @@ public sealed record ConversationMessageRequest
 
     [JsonPropertyName("content")]
     public required List<ContentRequest> Content { get; init; }
+
+    [JsonPropertyName("metadata")]
+    public JsonElement Metadata { get; init; }
 }
 
 public sealed record SpeakerRequest
@@ -99,7 +104,10 @@ public sealed record StartNewConversationResponse(
 public sealed record HistoryMessageResponse(
     [property: JsonPropertyName("id")] string Id,
     [property: JsonPropertyName("speaker")] SpeakerResponse Speaker,
-    [property: JsonPropertyName("content")] IReadOnlyList<ContentResponse> Content);
+    [property: JsonPropertyName("content")] IReadOnlyList<ContentResponse> Content,
+    [property: JsonPropertyName("metadata")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    JsonObject? Metadata = null);
 
 public sealed record SpeakerResponse(
     [property: JsonPropertyName("type")] string Type,
