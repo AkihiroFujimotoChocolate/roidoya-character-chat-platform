@@ -66,6 +66,8 @@ internal sealed class MongoProbe
     public Func<MongoCall, IReadOnlyList<BsonDocument>> Read { get; set; } =
         call => throw new InvalidOperationException($"No result was prepared for {call}.");
 
+    internal Action<MongoCall, Task>? ObserveReadTask { get; set; }
+
     public SdkGate ArmRead(Func<MongoCall, bool> predicate) =>
         Arm(c => c.Kind == "Find" && predicate(c), false);
 
