@@ -39,11 +39,14 @@ internal static class MongoConversationDocuments
             document["character"].AsBsonDocument["id"].AsString);
     }
 
-    public static BsonDocument Conversation(ConversationScope scope, ConversationId conversationId)
+    public static BsonDocument Conversation(
+        ConversationScope scope, ConversationId conversationId, DateTime timestamp)
     {
         var document = Base("conversation:" + conversationId.Value, "conversation", scope);
         document.Add("conversation", new BsonDocument("id", conversationId.Value));
-        document.Add("started_at", DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        document.Add("created_at", timestamp);
+        document.Add("updated_at", timestamp);
+        document.Add("started_at", timestamp.ToString("O", CultureInfo.InvariantCulture));
         document.Add("last_sequence", 0L);
         return document;
     }
@@ -53,7 +56,8 @@ internal static class MongoConversationDocuments
         ConversationId conversationId,
         InteractionId interactionId,
         ConversationMessage message,
-        long sequence)
+        long sequence,
+        DateTime timestamp)
     {
         var documentId = Guid.NewGuid().ToString("D");
         var document = Base("message:" + documentId, "message", scope, documentId);
@@ -70,6 +74,10 @@ internal static class MongoConversationDocuments
             new BsonDocument { { "type", "text" }, { "text", message.Text } }
         });
         document.Add("sequence", sequence);
+        document.Add("created_at", timestamp);
+        document.Add("updated_at", timestamp);
+        if (message.Metadata is not null)
+            document.Add("metadata", BsonDocument.Parse(message.Metadata.ToJsonString()));
         return document;
     }
 
