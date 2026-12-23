@@ -52,7 +52,8 @@ internal sealed class CoreTestHost : IAsyncDisposable
     internal MongoProbe Probe { get; } = new();
     internal string DatabaseName { get; }
 
-    internal async Task<ObservedReply> PostAsync(string operation, object request, SdkGate? gate = null)
+    internal async Task<ObservedReply> PostAsync(string operation, object request, SdkGate? gate = null,
+        Action? observeAtStart = null)
     {
         startup ??= Task.Run(() => factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false }));
         HttpClient client;
@@ -64,7 +65,7 @@ internal sealed class CoreTestHost : IAsyncDisposable
         }
         var path = "/core/v0.2/" + operation;
         var bytes = JsonSerializer.SerializeToUtf8Bytes(request);
-        var observation = new ResponseObservation((++requestNumber).ToString(System.Globalization.CultureInfo.InvariantCulture), gate);
+        var observation = new ResponseObservation((++requestNumber).ToString(System.Globalization.CultureInfo.InvariantCulture), gate, observeAtStart);
         currentRequest = observation;
         using var message = new HttpRequestMessage(HttpMethod.Post, path) { Content = new ByteArrayContent(bytes) };
         message.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
@@ -187,7 +188,7 @@ internal sealed class CoreTestHost : IAsyncDisposable
         catch (TimeoutException) { output.WriteLine("Timed out while stopping the test host."); throw; }
     }
 
-    private sealed class ResponseObservation(string id, SdkGate? gate)
+    private sealed class ResponseObservation(string id, SdkGate? gate, Action? observeAtStart)
     {
         internal string Id => id;
         internal int? StatusAtStart { get; private set; }
@@ -198,6 +199,7 @@ internal sealed class CoreTestHost : IAsyncDisposable
         {
             StateAtStart = gate?.ResultTask.Status;
             StatusAtStart = response.StatusCode;
+            observeAtStart?.Invoke();
             return Task.CompletedTask;
         }
     }

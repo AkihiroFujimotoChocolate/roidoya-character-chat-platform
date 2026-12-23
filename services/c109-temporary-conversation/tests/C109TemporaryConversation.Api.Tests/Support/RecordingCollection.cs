@@ -78,7 +78,9 @@ internal sealed class RecordingCollection<T>(MongoProbe probe, IMongoDatabase da
             return serializer.Deserialize(BsonDeserializationContext.CreateRoot(reader));
         }).ToArray();
         IAsyncCursor<TProjection> cursor = new PreparedCursor<TProjection>(batch);
-        return gate is null ? Task.FromResult(cursor) : gate.Bind(cursor);
+        var result = gate is null ? Task.FromResult(cursor) : gate.Bind(cursor);
+        probe.ObserveReadTask?.Invoke(call, result);
+        return result;
     }
 
     // Apply the public find projection before decoding the prepared BSON. Refuse
