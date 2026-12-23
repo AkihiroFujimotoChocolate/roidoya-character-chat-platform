@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using C109TemporaryConversation.Api.Conversations;
 
 namespace C109TemporaryConversation.Api.Contracts.V0_2;
@@ -43,7 +45,8 @@ internal static class ConversationConversions
             message.Id.Value,
             new SpeakerResponse(message.Speaker.Type == SpeakerType.Actor ? "actor" : "character",
                 message.Speaker.Id),
-            new[] { new ContentResponse("text", message.Text) })).ToArray();
+            new[] { new ContentResponse("text", message.Text) },
+            message.Metadata)).ToArray();
 
     private static ConversationMessage ConvertMessage(
         ConversationMessageRequest request, SpeakerType expectedSpeaker)
@@ -58,9 +61,18 @@ internal static class ConversationConversions
         if (request.Speaker.Type != expectedType)
             throw new BadHttpRequestException($"The message speaker type must be '{expectedType}'.");
 
+        JsonObject? metadata = null;
+        if (request.Metadata.ValueKind != JsonValueKind.Undefined)
+        {
+            if (request.Metadata.ValueKind != JsonValueKind.Object)
+                throw new BadHttpRequestException("metadata must be a JSON object.");
+            metadata = JsonNode.Parse(request.Metadata.GetRawText())!.AsObject();
+        }
+
         return new ConversationMessage(
             new MessageId(request.Id),
             new ConversationSpeaker(expectedSpeaker, request.Speaker.Id),
-            request.Content[0].Text);
+            request.Content[0].Text,
+            metadata);
     }
 }
