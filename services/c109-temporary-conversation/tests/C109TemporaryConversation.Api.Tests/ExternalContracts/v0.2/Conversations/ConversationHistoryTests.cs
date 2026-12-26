@@ -2,6 +2,7 @@
 // Temporary implementation for the Comic Market 109 (C109) exhibition. This service and the tests
 // that verify its external behavior are planned to be deleted and rewritten in the next development phase.
 
+using System.Collections.Concurrent;
 using System.Text.Json;
 using C109TemporaryConversation.Api.Tests.Support;
 using MongoDB.Bson;
@@ -126,6 +127,211 @@ public sealed class ConversationHistoryTests(ITestOutputHelper output)
         }
     }
 
+    private const string M1 = """{"scene":"受付","detail":{"ready":false},"tags":["昼","屋内"]}""";
+    private const string M2 = """{"scene":"観測","detail":{"ready":true},"tags":["夜","屋外"]}""";
+
+    [Theory(DisplayName = "C02-External-05: return each message's stored metadata in a mixed conversation history")]
+    [Trait("Case", "C02-External-05")]
+    [InlineData("C02-External-05-01", "Read A after switching to B. Preserve legacy omissions, objects and empty objects in order.",
+        "A", 8, "2026-12-20T00:00:00.000Z", null, null, M1, M2, "{}", null, null, "{}")]
+    public async Task GetHistory_MixedMessages_PreservesMetadataPerMessage(
+        string caseId, string condition, string target, int limit, string storedAt, params string?[] metadata)
+    {
+        var scope = ConversationScopeInput.From(caseId);
+        string preparedId = $"{caseId}:{target}";
+        var timestamp = new BsonDateTime(DateTimeOffset.Parse(storedAt,
+            System.Globalization.CultureInfo.InvariantCulture).UtcDateTime);
+        var messages = Enumerable.Range(1, metadata.Length).Select(sequence =>
+        {
+            var document = PreparedMessageDocument(preparedId, scope, caseId, sequence);
+            document["interaction_id"] = $"ba614450-6fad-4ef8-9253-{(sequence + 1) / 2:D12}";
+            if (sequence > 2)
+            {
+                document["created_at"] = timestamp;
+                document["updated_at"] = timestamp;
+            }
+            if (metadata[sequence - 1] is string json)
+                document["metadata"] = BsonDocument.Parse(json);
+            return document;
+        }).ToArray();
+
+        await using var host = new CoreTestHost(output, caseId,
+            $"{condition} Query {preparedId} and its messages with all metadata, limit={limit}. " +
+            $"Expect HTTP 200 after the SDK read, sequences 1 through {messages.Length}, no role. Wait up to 10 seconds per step.");
+        output.WriteLine($"Prepared SDK routes={scope.Route($"{caseId}:A")} then {scope.Route($"{caseId}:B")}");
+        output.WriteLine($"Prepared SDK conversation={ConversationDocument(preparedId, scope, messages.Length)}");
+        for (int i = 0; i < messages.Length; i++)
+            output.WriteLine($"Prepared SDK message={messages[i]}; expected HTTP metadata={metadata[i] ?? "<omitted>"}");
+
+        string id = await GetHistoryTargetAsync(host, scope, caseId, target);
+        output.WriteLine($"Use the first lookup result {id} for get-conversation-history after the switch to B.");
+        var targetDocuments = new HistoryTarget(id, scope, messages.Length, caseId, messages);
+        var readResults = new ConcurrentQueue<(MongoCall Call, Task Result)>();
+        host.Probe.ObserveReadTask = (call, result) => readResults.Enqueue((call, result));
+        (MongoCall Call, TaskStatus State)[] readsAtStart = [];
+        int start = host.Probe.Calls.Count;
+        host.Probe.Read = call =>
+        {
+            if (targetDocuments.SelectsConversation(call.Filter))
+                return targetDocuments.ReadConversation(call);
+            Assert.True(targetDocuments.SelectsMessages(call.Filter), $"Unexpected history query: {call.Filter}");
+            return PreparedMessageResult(call, messages);
+        };
+        var gate = host.Probe.ArmRead(call => targetDocuments.SelectsMessages(call.Filter));
+        var reply = await host.PostAsync("get-conversation-history", new { conversation = new { id }, limit }, gate,
+            observeAtStart: () =>
+            {
+                readsAtStart = readResults.ToArray().Select(read => (read.Call, read.Result.Status)).ToArray();
+                foreach (var read in readsAtStart)
+                    output.WriteLine($"OnStarting read: filter={read.Call.Filter}; sort={read.Call.Sort}; " +
+                        $"skip={read.Call.Skip}; limit={read.Call.Limit}; projection={read.Call.Projection}; task={read.State}");
+            });
+
+        var calls = host.Probe.Calls.Skip(start).ToArray();
+        Assert.All(calls, call =>
+        {
+            Assert.Equal("Find", call.Kind);
+            AssertCollection(call, host.DatabaseName);
+            AssertValidProjection(call.Projection);
+        });
+        var completedReads = readsAtStart.Where(read => read.State == TaskStatus.RanToCompletion)
+            .Select(read => read.Call).ToArray();
+        Assert.Contains(completedReads, call => targetDocuments.SelectsConversation(call.Filter));
+
+        static void AssertValidProjection(BsonDocument? projection)
+        {
+            if (projection is null) return;
+            var fields = projection.Where(field => field.Name != "_id").ToArray();
+            Assert.False(fields.Any(field => field.Value.ToBoolean()) &&
+                fields.Any(field => !field.Value.ToBoolean()),
+                $"Projection mixes inclusion and exclusion: {projection}");
+        }
+
+        // A query may exclude unrelated fields. Selecting only known metadata keys loses arbitrary fields.
+        static bool IncludesAllMetadata(BsonDocument? projection)
+        {
+            if (projection is null || projection.ElementCount == 0) return true;
+            if (projection.Names.Any(name => name.StartsWith("metadata.", StringComparison.Ordinal))) return false;
+            if (projection.TryGetValue("metadata", out var value)) return value.ToBoolean();
+            return !projection.Any(field => (field.Name != "_id" || projection.ElementCount == 1) && field.Value.ToBoolean());
+        }
+
+        var covered = completedReads.Where(call => targetDocuments.SelectsMessages(call.Filter) && IncludesAllMetadata(call.Projection))
+            .SelectMany(call => PreparedMessageResult(call, messages))
+            .Select(document => document["sequence"].AsInt32).Distinct().Order().ToArray();
+        Assert.Equal(Enumerable.Range(1, messages.Length), covered);
+
+        Assert.Equal(200, reply.StatusCode);
+        var returned = reply.Body.GetProperty("messages").EnumerateArray().ToArray();
+        Assert.Equal(messages.Length, returned.Length);
+        for (int i = 0; i < messages.Length; i++)
+        {
+            AssertHttpMessage(returned[i], MessageFor(caseId, scope, i + 1));
+            Assert.Equal(metadata[i] is not null, returned[i].TryGetProperty("metadata", out var actual));
+            if (metadata[i] is string expected)
+                Assert.True(JsonElement.DeepEquals(JsonElement.Parse(expected), actual),
+                    $"Message {i + 1}: expected metadata {expected}, received {actual.GetRawText()}.");
+        }
+    }
+
+    [Theory(DisplayName = "C02-External-06: store the metadata supplied for each message when recording a turn")]
+    [Trait("Case", "C02-External-06")]
+    [InlineData("C02-External-06-01", "Store distinct nested objects for the actor and character.",
+        8, "835433bc-0518-47e9-8bd2-5f9678723d22", M1, M2)]
+    [InlineData("C02-External-06-02", "Store an empty object for the actor and omit the character's metadata.",
+        8, "2bff8981-0a70-4e27-8265-1c364ca16d91", "{}", null)]
+    [InlineData("C02-External-06-03", "Omit the actor's metadata and store an empty object for the character.",
+        8, "1985a919-7b82-4b85-ae43-f1209ce979c8", null, "{}")]
+    public async Task RecordHistory_TwoMessages_StoresOnlySuppliedMetadata(
+        string caseId, string condition, int n, string interactionId, string? actorMetadata, string? characterMetadata)
+    {
+        var scope = ConversationScopeInput.From(caseId);
+        var input = MessageFor(caseId, scope, 1);
+        var answer = MessageFor(caseId, scope, 2);
+        var messages = new[] { (input, actorMetadata), (answer, characterMetadata) }.Select(pair =>
+        {
+            var (message, metadata) = pair;
+            var fields = new Dictionary<string, object>
+            {
+                ["id"] = message.Id,
+                ["speaker"] = new { type = message.SpeakerType, id = message.SpeakerId },
+                ["content"] = new[] { new { type = "text", text = message.Text } }
+            };
+            if (metadata is not null) fields["metadata"] = JsonElement.Parse(metadata);
+            return JsonSerializer.SerializeToElement(fields);
+        }).ToArray();
+
+        await using var host = new CoreTestHost(output, caseId,
+            $"{condition} SDK matches one update of A to {n + 2}, accepts both inserts in the same transaction and commits. " +
+            $"Expect HTTP 200 with interaction_id={interactionId} after commit. Wait up to 10 seconds per step.");
+        output.WriteLine($"Prepared SDK routes={scope.Route($"{caseId}:A")} then {scope.Route($"{caseId}:B")}");
+        output.WriteLine($"Prepared SDK conversation={ConversationDocument($"{caseId}:A", scope, n)}");
+        for (int i = 0; i < messages.Length; i++)
+            output.WriteLine($"Expected insert at {n + i + 1} for {caseId}:A, interaction_id={interactionId}, message={messages[i].GetRawText()}");
+
+        string id = await GetHistoryTargetAsync(host, scope, caseId, "A");
+        output.WriteLine($"Use the first lookup result {id} for record-conversation-history after the switch to B.");
+        var targetDocuments = new HistoryTarget(id, scope, n, caseId);
+        host.Probe.Read = call =>
+        {
+            Assert.True(targetDocuments.SelectsConversation(call.Filter), $"Unexpected recording query: {call.Filter}");
+            return targetDocuments.ReadConversation(call);
+        };
+        int start = host.Probe.Calls.Count;
+        var gate = host.Probe.ArmCommit();
+        var reply = await host.PostAsync("record-conversation-history", new
+        {
+            conversation = new { id }, interaction_id = interactionId, messages
+        }, gate);
+
+        var calls = host.Probe.Calls.Skip(start).ToArray();
+        AssertRecordedTurn(calls, host.DatabaseName, targetDocuments, interactionId, n, input, answer);
+        var inserts = calls.Where(call => call.Kind == "Insert").SelectMany(call => call.Documents).ToArray();
+        for (int i = 0; i < messages.Length; i++)
+        {
+            var document = Assert.Single(inserts, d => IntegerValue(d["sequence"]) == n + i + 1);
+            bool supplied = messages[i].TryGetProperty("metadata", out var expected);
+            Assert.Equal(supplied, document.TryGetValue("metadata", out var actual));
+            if (supplied) AssertMetadataValue(expected, actual);
+        }
+        Assert.Equal(200, reply.StatusCode);
+        Assert.Equal(interactionId, reply.Body.GetProperty("interaction_id").GetString());
+
+        static void AssertMetadataValue(JsonElement expected, BsonValue actual)
+        {
+            switch (expected.ValueKind)
+            {
+                case JsonValueKind.Object:
+                    Assert.Equal(BsonType.Document, actual.BsonType);
+                    var document = actual.AsBsonDocument;
+                    Assert.Equal(expected.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal),
+                        document.Names.Order(StringComparer.Ordinal));
+                    foreach (var property in expected.EnumerateObject())
+                        AssertMetadataValue(property.Value, document[property.Name]);
+                    break;
+                case JsonValueKind.Array:
+                    Assert.Equal(BsonType.Array, actual.BsonType);
+                    var array = actual.AsBsonArray;
+                    Assert.Equal(expected.GetArrayLength(), array.Count);
+                    for (int i = 0; i < array.Count; i++)
+                        AssertMetadataValue(expected[i], array[i]);
+                    break;
+                case JsonValueKind.String:
+                    Assert.Equal(BsonType.String, actual.BsonType);
+                    Assert.Equal(expected.GetString(), actual.AsString);
+                    break;
+                case JsonValueKind.True:
+                case JsonValueKind.False:
+                    Assert.Equal(BsonType.Boolean, actual.BsonType);
+                    Assert.Equal(expected.GetBoolean(), actual.AsBoolean);
+                    break;
+                default:
+                    Assert.Fail($"Unexpected metadata fixture: {expected.GetRawText()}");
+                    break;
+            }
+        }
+    }
+
     private static async Task<string> GetHistoryTargetAsync(CoreTestHost host, ConversationScopeInput scope, string caseId, string target)
     {
         if (target == "B")
@@ -170,7 +376,7 @@ public sealed class ConversationHistoryTests(ITestOutputHelper output)
 
     private static IReadOnlyList<BsonDocument> PreparedMessageResult(MongoCall call, BsonDocument[] messages)
     {
-        int[] fixtureOrder = [3, 1, 4, 2];
+        int[] fixtureOrder = [3, 1, 4, 2, 7, 5, 8, 6];
         var rows = fixtureOrder.Where(i => i <= messages.Length).Select(i => messages[i - 1]).ToArray();
         IOrderedEnumerable<BsonDocument>? sorted = null;
         if (call.Sort is not null)
@@ -300,14 +506,15 @@ public sealed class ConversationHistoryTests(ITestOutputHelper output)
         _ => throw new InvalidOperationException($"Expected a BSON integer, received {value}.")
     };
 
-    private sealed class HistoryTarget(string id, ConversationScopeInput scope, int n, string caseId)
+    private sealed class HistoryTarget(string id, ConversationScopeInput scope, int n, string caseId,
+        BsonDocument[]? preparedMessages = null)
     {
         public string Id => id;
         public BsonDocument Conversation { get; } = ConversationDocument(id, scope, n);
         private readonly BsonDocument route = scope.Route($"{caseId}:B");
         private readonly BsonDocument otherConversation = ConversationDocument(
             id.EndsWith(":A", StringComparison.Ordinal) ? $"{caseId}:B" : $"{caseId}:A", scope, n);
-        private readonly BsonDocument[] messages = Enumerable.Range(1, 4).Select(i =>
+        private readonly BsonDocument[] messages = preparedMessages ?? Enumerable.Range(1, 4).Select(i =>
             PreparedMessageDocument(id, scope, caseId, i)).ToArray();
 
         private IEnumerable<BsonDocument> OtherMessages()
